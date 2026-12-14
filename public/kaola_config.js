@@ -28,7 +28,11 @@
     packagesPath: '/api/v1/ecosystem/packages?service=office',
     checkoutPackageSessionPath: '/api/v1/checkout/package-sessions',
     subscriptionStatusPath: '/api/v1/customer/subscription',
-    orderStatusPath: '/api/v1/checkout/{orderCode}/status'
+    orderStatusPath: '/api/v1/checkout/{orderCode}/status',
+    desktopSsoSessionsPath: '/api/v1/sso/desktop/sessions',
+    desktopSsoLoginPath: '/api/v1/sso/desktop/login',
+    desktopSsoRegisterPath: '/api/v1/sso/desktop/register',
+    desktopSsoVerifyEmailPath: '/api/v1/sso/desktop/verify-email'
   };
 
   var LOCAL_DEFAULTS = {

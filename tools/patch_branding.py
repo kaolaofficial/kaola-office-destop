@@ -431,12 +431,14 @@ def main():
     except Exception as e:
         print(f"[WARN] Lỗi vá tab icon: {e}")
         
-    # Vá window & taskbar icon (:/app.ico & AppUserModelID)
+    # Vá window & taskbar icon (:/app.ico, standalone .ico, PE icons & AppUserModelID)
     try:
-        from patch_app_icon import patch_editors_app_icon, patch_desktop_editors
-        print("\n--- 1.2 VÁ ICON WINDOW & TASKBAR (:/app.ico & AppUserModelID) ---")
+        from patch_app_icon import generate_standalone_ico, patch_editors_app_icon, patch_desktop_editors, patch_pe_icons
+        print("\n--- 1.2 VÁ ICON WINDOW & TASKBAR (:/app.ico, PE ICON & AppUserModelID) ---")
+        generate_standalone_ico()
         patch_editors_app_icon()
         patch_desktop_editors()
+        patch_pe_icons()
     except Exception as e:
         print(f"[WARN] Lỗi vá app icon: {e}")
 

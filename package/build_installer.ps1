@@ -49,6 +49,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "[SUCCESS] Kiểm thử đạt 100%. Tiếp tục đóng gói." -ForegroundColor Green
 
+$existingSetup = Join-Path $scriptDir "Output\KaolaOffice_Setup.exe"
+if (Test-Path $existingSetup) {
+    Remove-Item -Path $existingSetup -Force -ErrorAction SilentlyContinue
+}
+
 & "$isccPath" "$issPath"
 
 if ($LASTEXITCODE -eq 0) {

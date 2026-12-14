@@ -70,7 +70,13 @@ def build_kaola_hybrid_ico():
     return header + dir_entries + b''.join(images)
 
 def generate_standalone_ico():
-    print('--- 1. TẠO CÁC FILE .ICO ĐỘ PHÂN GIẢI CAO (16 - 256px) ---')
+    print('--- 1. TẠO CÁC FILE .ICO & ĐỒNG BỘ ICON.PNG (16 - 256px) ---')
+    import shutil
+    for png_dst in [os.path.join(APP_DIR, 'icon.png'), os.path.join(BASE_DIR, 'public', 'icon.png')]:
+        if os.path.exists(os.path.dirname(png_dst)):
+            shutil.copy2(ICON_PNG, png_dst)
+            print(f'[OK] Đã đồng bộ {os.path.relpath(png_dst, BASE_DIR)} từ icon.png gốc')
+
     src = Image.open(ICON_PNG).convert('RGBA')
     ico_targets = [
         os.path.join(APP_DIR, 'app.ico'),

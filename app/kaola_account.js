@@ -29,7 +29,47 @@
   const KAOLA_ID_PACKAGES_PATH = CFG.packagesPath || '/api/v1/ecosystem/packages?service=office';
   const KAOLAPAY_BASE_URL = CFG.payUrl || CFG.idUrl;
   const APP_CODE = CFG.appCode || 'kaolaoffice';
+  const APP_VERSION = CFG.appVersion || '2.0.1';
   const STORAGE_KEY = 'kaola_account_user';
+  const STORAGE_TOKEN_KEY = 'kaola_account_token';
+  const PENDING_SSO_STORAGE_KEY = 'kaola_pending_sso_session';
+  const DEVICE_ID_STORAGE_KEY = 'kaola_office_device_id';
+
+  const DESKTOP_SSO_SESSIONS_PATH = CFG.desktopSsoSessionsPath || '/api/v1/sso/desktop/sessions';
+  const DESKTOP_SSO_LOGIN_PATH = CFG.desktopSsoLoginPath || '/api/v1/sso/desktop/login';
+  const DESKTOP_SSO_REGISTER_PATH = CFG.desktopSsoRegisterPath || '/api/v1/sso/desktop/register';
+  const DESKTOP_SSO_VERIFY_EMAIL_PATH = CFG.desktopSsoVerifyEmailPath || '/api/v1/sso/desktop/verify-email';
+
+  function getIdEndpoints(path) {
+    if (typeof CFG.getIdApiUrls === 'function') {
+      return CFG.getIdApiUrls(path);
+    }
+    return [KAOLA_ID_PORTAL_URL + path];
+  }
+
+  function getOrCreateDeviceId() {
+    try {
+      let id = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+      if (!id) {
+        id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : ('dev_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 10));
+        localStorage.setItem(DEVICE_ID_STORAGE_KEY, id);
+      }
+      return id;
+    } catch (e) {
+      return 'kaola_desktop';
+    }
+  }
+
+  function detectOsLabel() {
+    try {
+      const ua = navigator.userAgent || '';
+      if (/Mac OS X|Macintosh/i.test(ua)) return 'macOS';
+      if (/Linux/i.test(ua)) return 'Linux';
+    } catch (e) {}
+    return 'Windows';
+  }
 
   let globalOpenModal = null;
   let globalCloseModal = null;
@@ -96,6 +136,15 @@
   let activePollingInterval = null;
   let currentOrderCode = null;
   let activeAuthTab = 'login'; // 'login' hoặc 'register'
+
+  // State cho Đăng nhập một chạm (Desktop SSO) & OTP/2FA
+  let currentSsoSession = null;
+  let activeSsoPollingInterval = null;
+  let activeSsoCountdownInterval = null;
+  let isCheckingSsoStatus = false;
+  let pendingVerificationEmail = '';
+  let requiresTotpInput = false;
+  let globalCheckDesktopSsoStatus = null;
 
   // Đồng bộ phiên tài khoản Kaola ID với danh sách Đám mây (PortalsStore) của ứng dụng
   function syncDrivePortal(userObj) {
@@ -211,6 +260,21 @@
       syncCustomerSubscription(currentUser.email);
     }
 
+    // Tự động khôi phục phiên Đăng nhập một chạm đang chờ (nếu vừa chuyển qua trình duyệt xác nhận)
+    if (!currentUser) {
+      try {
+        const savedSso = JSON.parse(localStorage.getItem(PENDING_SSO_STORAGE_KEY) || 'null');
+        if (savedSso && savedSso.sessionId && savedSso.pollToken && savedSso.expiresAtMs > Date.now()) {
+          currentSsoSession = savedSso;
+          if (typeof globalCheckDesktopSsoStatus === 'function') {
+            globalCheckDesktopSsoStatus(false);
+          }
+        } else if (savedSso) {
+          localStorage.removeItem(PENDING_SSO_STORAGE_KEY);
+        }
+      } catch (e) {}
+    }
+
     // Tự động kiểm tra đơn hàng đang chờ hoặc vừa thanh toán
     if (!currentUser?.is_vip) {
       try {
@@ -229,10 +293,19 @@
   }
 
   // 2. Lưu thông tin người dùng
-  function saveAccount(userObj) {
+  function saveAccount(userObj, accessToken) {
     currentUser = userObj;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(userObj));
+      if (accessToken) {
+        localStorage.setItem(STORAGE_TOKEN_KEY, accessToken);
+      }
+      localStorage.removeItem(PENDING_SSO_STORAGE_KEY);
+      if (userObj && userObj.is_vip) {
+        const banner = document.getElementById('kaola-ad-root');
+        if (banner) banner.style.display = 'none';
+        sessionStorage.setItem('kaola_ad_dismissed', 'true');
+      }
       syncDrivePortal(userObj);
       window.dispatchEvent(new CustomEvent('kaola:auth_change', { detail: userObj }));
     } catch (e) {
@@ -244,8 +317,11 @@
   // 3. Đăng xuất
   function logoutAccount() {
     currentUser = null;
+    currentSsoSession = null;
     try {
       localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(STORAGE_TOKEN_KEY);
+      localStorage.removeItem(PENDING_SSO_STORAGE_KEY);
       removeDrivePortal();
       window.dispatchEvent(new CustomEvent('kaola:auth_change', { detail: null }));
     } catch (e) {}
@@ -569,41 +645,96 @@
               </div>
             </div>
 
-            <!-- Tab Đăng nhập / Đăng ký -->
-            <div class="kaola-auth-tabs">
-              <button id="kaola-tab-login" class="kaola-auth-tab active">Đăng nhập</button>
-              <button id="kaola-tab-register" class="kaola-auth-tab">Đăng ký mới</button>
+            <!-- Panel chính: Tab Đăng nhập / Đăng ký -->
+            <div id="kaola-auth-main-panel" style="display: flex; flex-direction: column; gap: 16px;">
+              <div class="kaola-auth-tabs">
+                <button id="kaola-tab-login" class="kaola-auth-tab active">Đăng nhập</button>
+                <button id="kaola-tab-register" class="kaola-auth-tab">Đăng ký mới</button>
+              </div>
+
+              <!-- Form fields -->
+              <div class="kaola-auth-form">
+                <div id="kaola-group-name" class="kaola-form-group" style="display: none;">
+                  <label for="kaola-input-name">Họ và tên của bạn:</label>
+                  <input id="kaola-input-name" type="text" class="kaola-input" placeholder="Ví dụ: Nguyễn Văn A" />
+                </div>
+
+                <div class="kaola-form-group">
+                  <label for="kaola-input-auth-email">Email hoặc Tên tài khoản Kaola:</label>
+                  <input id="kaola-input-auth-email" type="text" class="kaola-input" placeholder="tenbanchuyennghiep@kaola.vn" />
+                </div>
+
+                <div class="kaola-form-group">
+                  <label for="kaola-input-auth-pass">Mật khẩu:</label>
+                  <input id="kaola-input-auth-pass" type="password" class="kaola-input" placeholder="Nhập mật khẩu..." />
+                </div>
+
+                <div id="kaola-group-totp" class="kaola-form-group" style="display: none;">
+                  <label for="kaola-input-totp">Mã bảo mật 2 lớp (2FA Authenticator 6 số):</label>
+                  <input id="kaola-input-totp" type="text" maxlength="10" class="kaola-input" placeholder="Nhập mã 6 số..." />
+                </div>
+
+                <div id="kaola-group-email-otp" class="kaola-form-group" style="display: none; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px;">
+                  <label for="kaola-input-email-otp" style="color: #1e40af; font-weight: 700;">Mã OTP kích hoạt Email (6 số vừa gửi vào hộp thư):</label>
+                  <div style="display: flex; gap: 8px; margin-top: 4px;">
+                    <input id="kaola-input-email-otp" type="text" maxlength="6" class="kaola-input" style="font-weight: 700; letter-spacing: 3px; text-align: center;" placeholder="000000" />
+                    <button type="button" id="kaola-btn-verify-email-otp" class="kaola-btn-primary" style="white-space: nowrap; margin-top: 0; padding: 10px 16px;">Kích hoạt</button>
+                  </div>
+                </div>
+
+                <button id="kaola-btn-submit-auth" class="kaola-btn-primary">
+                  <span>Đăng nhập Kaola ID</span>
+                </button>
+
+                <div class="kaola-divider-or">HOẶC</div>
+
+                <a id="kaola-link-sso" href="${KAOLA_ID_PORTAL_URL}" target="_blank" class="kaola-btn-sso">
+                  <span>⚡ Đăng nhập một chạm qua id.kaola.vn</span>
+                </a>
+
+                <div id="kaola-link-goto-pricing" class="kaola-link-pricing">
+                  ⭐ Bạn muốn tìm hiểu các gói Kaola Pro & Doanh Nghiệp? Xem bảng giá →
+                </div>
+              </div>
             </div>
 
-            <!-- Form fields -->
-            <div class="kaola-auth-form">
-              <div id="kaola-group-name" class="kaola-form-group" style="display: none;">
-                <label for="kaola-input-name">Họ và tên của bạn:</label>
-                <input id="kaola-input-name" type="text" class="kaola-input" placeholder="Ví dụ: Nguyễn Văn A" />
+            <!-- Panel chờ xác nhận Đăng nhập một chạm trên trình duyệt -->
+            <div id="kaola-sso-waiting-box" class="kaola-sso-waiting-box" style="display: none;">
+              <div class="kaola-sso-pulse-wrap">
+                <div class="kaola-sso-spinner"></div>
+                <img src="${KAOLA_FAVICON_DATA_URI}" alt="Kaola" style="width: 30px; height: 30px; border-radius: 50%;" />
               </div>
 
-              <div class="kaola-form-group">
-                <label for="kaola-input-auth-email">Email hoặc Tên tài khoản Kaola:</label>
-                <input id="kaola-input-auth-email" type="text" class="kaola-input" placeholder="tenbanchuyennghiep@kaola.vn" />
+              <div>
+                <div style="font-size: 15px; font-weight: 700; color: #0f172a;">Đang chờ xác nhận trên trình duyệt...</div>
+                <div style="font-size: 12.5px; color: #475569; margin-top: 4px; line-height: 1.45;">
+                  Hãy bấm nút <strong>"Xác nhận đăng nhập vào Kaola Office"</strong> trên cửa sổ trình duyệt vừa mở. Ứng dụng sẽ tự động đăng nhập ngay lập tức.
+                </div>
               </div>
 
-              <div class="kaola-form-group">
-                <label for="kaola-input-auth-pass">Mật khẩu:</label>
-                <input id="kaola-input-auth-pass" type="password" class="kaola-input" placeholder="Nhập mật khẩu..." />
+              <div class="kaola-sso-code-card">
+                <div style="text-align: left;">
+                  <div style="font-size: 11px; color: #64748b; font-weight: 500;">Mã đối chiếu phiên</div>
+                  <div id="kaola-sso-user-code" class="kaola-sso-code-value">---</div>
+                </div>
+                <div style="text-align: right;">
+                  <div style="font-size: 11px; color: #64748b; font-weight: 500;">Thời gian hiệu lực</div>
+                  <div id="kaola-sso-countdown" style="font-size: 13px; font-weight: 700; color: #2563eb;">10:00</div>
+                </div>
               </div>
 
-              <button id="kaola-btn-submit-auth" class="kaola-btn-primary">
-                <span>Đăng nhập Kaola ID</span>
-              </button>
-
-              <div class="kaola-divider-or">HOẶC</div>
-
-              <a id="kaola-link-sso" href="${KAOLA_ID_PORTAL_URL}" target="_blank" class="kaola-btn-sso">
-                <span>⚡ Đăng nhập một chạm qua id.kaola.vn</span>
-              </a>
-
-              <div id="kaola-link-goto-pricing" class="kaola-link-pricing">
-                ⭐ Bạn muốn tìm hiểu các gói Kaola Pro & Doanh Nghiệp? Xem bảng giá →
+              <div class="kaola-sso-actions">
+                <button type="button" id="kaola-btn-sso-check-now" class="kaola-btn-primary" style="width: 100%; margin-top: 0;">
+                  <span>🔄 Tôi đã xác nhận / Kiểm tra ngay</span>
+                </button>
+                <div class="kaola-sso-secondary-row">
+                  <button type="button" id="kaola-btn-sso-reopen" class="kaola-btn-sso" style="padding: 8px 12px; font-size: 12.5px;">
+                    <span>🌐 Mở lại trình duyệt</span>
+                  </button>
+                  <button type="button" id="kaola-btn-sso-cancel" class="kaola-btn-sso" style="padding: 8px 12px; font-size: 12.5px; color: #64748b;">
+                    <span>← Quay lại</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -998,6 +1129,13 @@
         showView('profile');
       } else {
         showView('auth');
+        if (currentSsoSession && currentSsoSession.expiresAtMs > Date.now()) {
+          toggleSsoWaitingUI(true);
+          startSsoPollingLoop();
+          checkDesktopSsoStatus(false);
+        } else {
+          toggleSsoWaitingUI(false);
+        }
       }
     }
 
@@ -1096,6 +1234,290 @@
     if (btnResetAvatarVip) btnResetAvatarVip.addEventListener('click', resetToDefaultLogo);
     if (btnResetAvatarNormal) btnResetAvatarNormal.addEventListener('click', resetToDefaultLogo);
 
+    const authMainPanel = document.getElementById('kaola-auth-main-panel');
+    const ssoWaitingBox = document.getElementById('kaola-sso-waiting-box');
+    const ssoUserCodeEl = document.getElementById('kaola-sso-user-code');
+    const ssoCountdownEl = document.getElementById('kaola-sso-countdown');
+    const linkSso = document.getElementById('kaola-link-sso');
+    const btnSsoCheckNow = document.getElementById('kaola-btn-sso-check-now');
+    const btnSsoReopen = document.getElementById('kaola-btn-sso-reopen');
+    const btnSsoCancel = document.getElementById('kaola-btn-sso-cancel');
+    const groupTotp = document.getElementById('kaola-group-totp');
+    const inputTotp = document.getElementById('kaola-input-totp');
+    const groupEmailOtp = document.getElementById('kaola-group-email-otp');
+    const inputEmailOtp = document.getElementById('kaola-input-email-otp');
+    const btnVerifyEmailOtp = document.getElementById('kaola-btn-verify-email-otp');
+
+    function resetAuthSubfields() {
+      requiresTotpInput = false;
+      pendingVerificationEmail = '';
+      if (groupTotp) groupTotp.style.display = 'none';
+      if (inputTotp) inputTotp.value = '';
+      if (groupEmailOtp) groupEmailOtp.style.display = 'none';
+      if (inputEmailOtp) inputEmailOtp.value = '';
+    }
+
+    function stopSsoTimers(clearSession = false) {
+      if (activeSsoPollingInterval) {
+        clearInterval(activeSsoPollingInterval);
+        activeSsoPollingInterval = null;
+      }
+      if (activeSsoCountdownInterval) {
+        clearInterval(activeSsoCountdownInterval);
+        activeSsoCountdownInterval = null;
+      }
+      if (clearSession) {
+        currentSsoSession = null;
+        try { localStorage.removeItem(PENDING_SSO_STORAGE_KEY); } catch (e) {}
+      }
+    }
+
+    function toggleSsoWaitingUI(isWaiting) {
+      if (authMainPanel) authMainPanel.style.display = isWaiting ? 'none' : 'flex';
+      if (ssoWaitingBox) ssoWaitingBox.style.display = isWaiting ? 'flex' : 'none';
+    }
+
+    function completeAuthenticatedSession(data, successMsg) {
+      stopSsoTimers(true);
+      toggleSsoWaitingUI(false);
+      resetAuthSubfields();
+
+      const rawUser = data.user || {};
+      const sub = data.subscription || {};
+      const company = data.company || null;
+      const isVip = !!(rawUser.is_vip || sub.is_vip || sub.has_active_subscription);
+
+      const userObj = {
+        id: rawUser.id || rawUser.kaola_id || null,
+        kaola_id: rawUser.kaola_id || rawUser.id || null,
+        email: rawUser.email || '',
+        name: rawUser.name || (rawUser.email ? rawUser.email.split('@')[0] : 'Người dùng Kaola'),
+        phone: rawUser.phone || '',
+        avatar: rawUser.avatar_url || rawUser.avatar || '',
+        role: rawUser.role || 'member',
+        company_role: rawUser.company_role || 'member',
+        company: company,
+        is_vip: isVip,
+        is_internal: !!(rawUser.is_internal || sub.is_internal),
+        plan_code: rawUser.plan_code || sub.plan_code || (isVip ? 'pro' : 'office-free'),
+        plan_name: rawUser.plan_name || sub.plan_name || (isVip ? 'Gói Kaola Office Pro' : 'Gói Miễn Phí Trọn Đời'),
+        order_code: rawUser.order_code || sub.order_code || '',
+        paid_at: rawUser.paid_at || sub.paid_at || '',
+        expires_at: rawUser.expires_at || sub.expires_at || '',
+        logged_in_at: new Date().toISOString()
+      };
+
+      saveAccount(userObj, data.access_token || '');
+      showView('profile');
+      showAlert(successMsg || `🎉 Đăng nhập thành công! Xin chào ${userObj.name}.`, true);
+    }
+
+    async function checkDesktopSsoStatus(isManual = false) {
+      if (!currentSsoSession || !currentSsoSession.sessionId || !currentSsoSession.pollToken) {
+        return false;
+      }
+      if (isCheckingSsoStatus) return false;
+      isCheckingSsoStatus = true;
+
+      try {
+        const path = `${DESKTOP_SSO_SESSIONS_PATH}/${encodeURIComponent(currentSsoSession.sessionId)}/status?poll_token=${encodeURIComponent(currentSsoSession.pollToken)}&_t=${Date.now()}`;
+        const urls = getIdEndpoints(path);
+        let data = null;
+
+        for (const url of urls) {
+          try {
+            const res = await fetch(url, {
+              method: 'GET',
+              headers: {
+                'Accept': 'application/json',
+                'X-Poll-Token': currentSsoSession.pollToken
+              },
+              signal: AbortSignal.timeout ? AbortSignal.timeout(3500) : undefined
+            });
+            const ct = res.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) continue;
+            data = await res.json();
+            break;
+          } catch (e) {}
+        }
+
+        if (!data) {
+          if (isManual) {
+            showAlert('Đang kết nối tới cổng Kaola ID... Vui lòng thử lại sau giây lát.');
+          }
+          return false;
+        }
+
+        if (data.status === 'approved' && data.user) {
+          completeAuthenticatedSession(
+            data,
+            `🎉 Đăng nhập một chạm thành công! Xin chào ${data.user.name || data.user.email}.`
+          );
+          return true;
+        }
+
+        if (data.status === 'cancelled') {
+          stopSsoTimers(true);
+          toggleSsoWaitingUI(false);
+          showAlert('Bạn đã hủy yêu cầu đăng nhập một chạm trên trình duyệt.');
+          return false;
+        }
+
+        if (data.status === 'expired') {
+          stopSsoTimers(true);
+          toggleSsoWaitingUI(false);
+          showAlert('Phiên đăng nhập một chạm đã hết hạn. Vui lòng bấm lại để tạo phiên mới.');
+          return false;
+        }
+
+        if (isManual && data.status === 'pending') {
+          showAlert('Chưa nhận được xác nhận từ trình duyệt. Hãy bấm nút "Xác nhận đăng nhập vào Kaola Office" trên trang id.kaola.vn vừa mở.');
+        }
+      } finally {
+        isCheckingSsoStatus = false;
+      }
+      return false;
+    }
+    globalCheckDesktopSsoStatus = checkDesktopSsoStatus;
+
+    function startSsoPollingLoop() {
+      stopSsoTimers(false);
+      if (!currentSsoSession) return;
+
+      if (ssoUserCodeEl) ssoUserCodeEl.textContent = currentSsoSession.userCode || '---';
+
+      const updateTimer = () => {
+        if (!currentSsoSession) return;
+        const remainSec = Math.max(0, Math.floor((currentSsoSession.expiresAtMs - Date.now()) / 1000));
+        if (ssoCountdownEl) {
+          const mins = String(Math.floor(remainSec / 60)).padStart(2, '0');
+          const secs = String(remainSec % 60).padStart(2, '0');
+          ssoCountdownEl.textContent = `${mins}:${secs}`;
+        }
+        if (remainSec <= 0) {
+          stopSsoTimers(true);
+          toggleSsoWaitingUI(false);
+          showAlert('Phiên đăng nhập một chạm đã hết thời gian chờ. Vui lòng bấm lại.');
+        }
+      };
+
+      updateTimer();
+      activeSsoCountdownInterval = setInterval(updateTimer, 1000);
+      activeSsoPollingInterval = setInterval(() => {
+        checkDesktopSsoStatus(false);
+      }, 2000);
+    }
+
+    async function initiateOneTapSso() {
+      hideAlert();
+      if (linkSso) {
+        linkSso.style.pointerEvents = 'none';
+        linkSso.style.opacity = '0.7';
+      }
+
+      try {
+        const urls = getIdEndpoints(DESKTOP_SSO_SESSIONS_PATH);
+        let sessionResp = null;
+        let lastErr = '';
+
+        for (const url of urls) {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
+              },
+              body: JSON.stringify({
+                app_code: APP_CODE,
+                app_name: 'Kaola Office',
+                os: detectOsLabel(),
+                app_version: APP_VERSION,
+                device_id: getOrCreateDeviceId(),
+                mode: activeAuthTab,
+                email: (inputEmail && inputEmail.value || '').trim(),
+                name: (inputName && inputName.value || '').trim()
+              }),
+              signal: AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
+            });
+            const data = await res.json();
+            if (res.ok && data && data.session_id && data.poll_token) {
+              sessionResp = data;
+              break;
+            }
+            lastErr = (data && data.message) || `HTTP ${res.status}`;
+          } catch (err) {
+            lastErr = err.message || 'Không thể kết nối tới máy chủ Kaola ID';
+          }
+        }
+
+        if (!sessionResp) {
+          showAlert(`Không thể khởi tạo phiên Đăng nhập một chạm (${lastErr}). Vui lòng kiểm tra kết nối mạng.`);
+          return;
+        }
+
+        const expiresInSec = Number(sessionResp.expires_in) || 600;
+        currentSsoSession = {
+          sessionId: sessionResp.session_id,
+          pollToken: sessionResp.poll_token,
+          userCode: sessionResp.user_code || '---',
+          authorizeUrl: sessionResp.authorize_url || `${KAOLA_ID_PORTAL_URL}/sso/desktop/${sessionResp.session_id}`,
+          expiresAtMs: Date.now() + expiresInSec * 1000
+        };
+
+        try {
+          localStorage.setItem(PENDING_SSO_STORAGE_KEY, JSON.stringify(currentSsoSession));
+        } catch (e) {}
+
+        toggleSsoWaitingUI(true);
+        startSsoPollingLoop();
+
+        try {
+          window.open(currentSsoSession.authorizeUrl, '_blank');
+        } catch (e) {
+          console.warn('Không thể tự mở trình duyệt:', e);
+        }
+      } finally {
+        if (linkSso) {
+          linkSso.style.pointerEvents = '';
+          linkSso.style.opacity = '';
+        }
+      }
+    }
+
+    if (linkSso) {
+      linkSso.addEventListener('click', function (e) {
+        e.preventDefault();
+        initiateOneTapSso();
+      });
+    }
+
+    if (btnSsoCheckNow) {
+      btnSsoCheckNow.addEventListener('click', async function () {
+        btnSsoCheckNow.disabled = true;
+        btnSsoCheckNow.innerHTML = '<span>⏳ Đang kiểm tra xác nhận...</span>';
+        await checkDesktopSsoStatus(true);
+        btnSsoCheckNow.disabled = false;
+        btnSsoCheckNow.innerHTML = '<span>🔄 Tôi đã xác nhận / Kiểm tra ngay</span>';
+      });
+    }
+
+    if (btnSsoReopen) {
+      btnSsoReopen.addEventListener('click', function () {
+        if (currentSsoSession && currentSsoSession.authorizeUrl) {
+          window.open(currentSsoSession.authorizeUrl, '_blank');
+        }
+      });
+    }
+
+    if (btnSsoCancel) {
+      btnSsoCancel.addEventListener('click', function () {
+        stopSsoTimers(true);
+        toggleSsoWaitingUI(false);
+        hideAlert();
+      });
+    }
+
     // Chuyển Tab Đăng nhập / Đăng ký
     if (tabLogin && tabRegister) {
       tabLogin.addEventListener('click', () => {
@@ -1103,6 +1525,7 @@
         tabLogin.classList.add('active');
         tabRegister.classList.remove('active');
         groupName.style.display = 'none';
+        resetAuthSubfields();
         btnSubmitAuth.innerHTML = '<span>Đăng nhập Kaola ID</span>';
         hideAlert();
       });
@@ -1112,49 +1535,187 @@
         tabRegister.classList.add('active');
         tabLogin.classList.remove('active');
         groupName.style.display = 'flex';
+        resetAuthSubfields();
         btnSubmitAuth.innerHTML = '<span>Tạo tài khoản Kaola ID (Miễn phí)</span>';
         hideAlert();
       });
     }
 
-    // Xử lý nút Đăng nhập / Đăng ký trong Office
+    async function handleVerifyEmailOtp() {
+      const otp = (inputEmailOtp && inputEmailOtp.value || '').trim();
+      const email = pendingVerificationEmail || (inputEmail && inputEmail.value || '').trim();
+      if (!otp || otp.length !== 6) {
+        showAlert('Vui lòng nhập đủ mã OTP gồm 6 chữ số!');
+        return;
+      }
+      if (btnVerifyEmailOtp) {
+        btnVerifyEmailOtp.disabled = true;
+        btnVerifyEmailOtp.textContent = 'Đang xác thực...';
+      }
+      try {
+        const urls = getIdEndpoints(DESKTOP_SSO_VERIFY_EMAIL_PATH);
+        let respData = null;
+        let respOk = false;
+        for (const url of urls) {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+              body: JSON.stringify({
+                email: email.includes('@') ? email : `${email}@kaola.vn`,
+                otp: otp,
+                app_code: APP_CODE,
+                device_id: getOrCreateDeviceId()
+              })
+            });
+            respData = await res.json();
+            respOk = res.ok && respData && respData.success && respData.user;
+            break;
+          } catch (e) {}
+        }
+
+        if (respOk) {
+          completeAuthenticatedSession(respData, '🎉 Kích hoạt & đăng nhập Kaola ID thành công!');
+        } else {
+          showAlert((respData && respData.message) || 'Mã xác thực OTP không hợp lệ hoặc đã hết hạn.');
+        }
+      } finally {
+        if (btnVerifyEmailOtp) {
+          btnVerifyEmailOtp.disabled = false;
+          btnVerifyEmailOtp.textContent = 'Kích hoạt';
+        }
+      }
+    }
+
+    if (btnVerifyEmailOtp) {
+      btnVerifyEmailOtp.addEventListener('click', handleVerifyEmailOtp);
+    }
+
+    // Xử lý nút Đăng nhập / Đăng ký trực tiếp qua API Kaola ID
+    async function submitDirectAuth() {
+      const rawEmail = (inputEmail.value || '').trim();
+      const pass = (inputPass.value || '').trim();
+      const name = (inputName.value || '').trim();
+      const totpCode = (inputTotp && inputTotp.value || '').trim();
+
+      if (!rawEmail) {
+        showAlert('Vui lòng nhập Email hoặc tên tài khoản!');
+        return;
+      }
+
+      if (!pass) {
+        showAlert('Vui lòng nhập mật khẩu!');
+        return;
+      }
+
+      if (activeAuthTab === 'register' && pass.length < 6) {
+        showAlert('Mật khẩu phải có ít nhất 6 ký tự!');
+        return;
+      }
+
+      const normalizedEmail = rawEmail.includes('@') ? rawEmail.toLowerCase() : `${rawEmail.toLowerCase()}@kaola.vn`;
+      const defaultBtnHtml = activeAuthTab === 'login'
+        ? '<span>Đăng nhập Kaola ID</span>'
+        : '<span>Tạo tài khoản Kaola ID (Miễn phí)</span>';
+
+      btnSubmitAuth.disabled = true;
+      btnSubmitAuth.innerHTML = '<span>⏳ Đang xác thực với Kaola ID...</span>';
+
+      try {
+        const endpointPath = activeAuthTab === 'login' ? DESKTOP_SSO_LOGIN_PATH : DESKTOP_SSO_REGISTER_PATH;
+        const urls = getIdEndpoints(endpointPath);
+        let respData = null;
+        let httpStatus = 0;
+        let networkError = false;
+
+        for (const url of urls) {
+          try {
+            const res = await fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
+              },
+              body: JSON.stringify({
+                name: name,
+                email: normalizedEmail,
+                password: pass,
+                totp_code: totpCode || undefined,
+                app_code: APP_CODE,
+                device_id: getOrCreateDeviceId()
+              }),
+              signal: AbortSignal.timeout ? AbortSignal.timeout(6000) : undefined
+            });
+            httpStatus = res.status;
+            respData = await res.json();
+            networkError = false;
+            break;
+          } catch (err) {
+            networkError = true;
+          }
+        }
+
+        if (networkError || !respData) {
+          showAlert('Không thể kết nối tới cổng xác thực id.kaola.vn. Vui lòng kiểm tra kết nối Internet của bạn.');
+          return;
+        }
+
+        if (respData.email_verification_required) {
+          pendingVerificationEmail = respData.email || normalizedEmail;
+          if (groupEmailOtp) groupEmailOtp.style.display = 'flex';
+          if (inputEmailOtp) inputEmailOtp.focus();
+          showAlert(respData.message || `Vui lòng nhập mã OTP 6 số gửi tới ${pendingVerificationEmail}.`, activeAuthTab === 'register');
+          return;
+        }
+
+        if (respData.totp_required) {
+          requiresTotpInput = true;
+          if (groupTotp) groupTotp.style.display = 'flex';
+          if (inputTotp) inputTotp.focus();
+          showAlert(respData.message || 'Vui lòng nhập mã bảo mật 2 lớp (2FA) gồm 6 chữ số.');
+          return;
+        }
+
+        if (httpStatus >= 200 && httpStatus < 300 && respData.success && respData.user) {
+          completeAuthenticatedSession(
+            respData,
+            activeAuthTab === 'login'
+              ? `🎉 Đăng nhập Kaola ID thành công! Xin chào ${respData.user.name || normalizedEmail}.`
+              : '🎉 Tạo tài khoản Kaola ID thành công!'
+          );
+          return;
+        }
+
+        showAlert(respData.message || 'Đăng nhập không thành công. Vui lòng kiểm tra lại thông tin.');
+      } finally {
+        btnSubmitAuth.disabled = false;
+        btnSubmitAuth.innerHTML = requiresTotpInput
+          ? '<span>Xác nhận mã 2FA & Đăng nhập</span>'
+          : defaultBtnHtml;
+      }
+    }
+
     if (btnSubmitAuth) {
-      btnSubmitAuth.addEventListener('click', function () {
-        const email = (inputEmail.value || '').trim();
-        const pass = (inputPass.value || '').trim();
-        const name = (inputName.value || '').trim();
+      btnSubmitAuth.addEventListener('click', submitDirectAuth);
+    }
 
-        if (!email) {
-          showAlert('Vui lòng nhập Email hoặc tên tài khoản!');
-          return;
-        }
-
-        if (!pass) {
-          showAlert('Vui lòng nhập mật khẩu!');
-          return;
-        }
-
-        const displayName = name || email.split('@')[0];
-        const userObj = {
-          email: email.includes('@') ? email : `${email}@kaola.vn`,
-          name: displayName,
-          is_vip: false,
-          created_at: new Date().toISOString()
-        };
-
-        saveAccount(userObj);
-        showAlert(activeAuthTab === 'login' ? 'Đăng nhập Kaola ID thành công!' : 'Tạo tài khoản Kaola ID thành công!', true);
-
-        // Kiểm tra ngay xem tài khoản này đã có gói dịch vụ trên KaolaPay chưa
-        syncCustomerSubscription(userObj.email).then((sub) => {
-          if (sub?.has_active_subscription) {
-            showAlert(`Chào mừng bạn! Gói ${sub.plan_name} đã được kích hoạt thành công.`, true);
+    [inputEmail, inputPass, inputTotp].forEach(inp => {
+      if (inp) {
+        inp.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitDirectAuth();
           }
         });
+      }
+    });
 
-        setTimeout(() => {
-          showView('profile');
-        }, 500);
+    if (inputEmailOtp) {
+      inputEmailOtp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleVerifyEmailOtp();
+        }
       });
     }
 
@@ -1262,7 +1823,10 @@
     }
 
     // Tự động kiểm tra trạng thái ngay khi người dùng chuyển cửa sổ từ trình duyệt về ứng dụng
-    window.addEventListener('focus', function () {
+    function handleWindowReturnFocus() {
+      if (!currentUser && currentSsoSession && currentSsoSession.expiresAtMs > Date.now()) {
+        checkDesktopSsoStatus(false);
+      }
       const viewCheckout = document.getElementById('kaola-view-checkout');
       if (viewCheckout && viewCheckout.style.display !== 'none' && currentOrderCode) {
         const email = (currentUser && currentUser.email) || (inputEmail && inputEmail.value.trim()) || 'guest@kaola.vn';
@@ -1270,6 +1834,13 @@
         checkOrderStatus(currentOrderCode, email, plan, false);
       } else if (currentUser?.email) {
         syncCustomerSubscription(currentUser.email);
+      }
+    }
+
+    window.addEventListener('focus', handleWindowReturnFocus);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') {
+        handleWindowReturnFocus();
       }
     });
   }
